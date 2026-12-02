@@ -8,7 +8,6 @@ GRANT USAGE ON SEQUENCE public.store_order_number_seq TO service_role;
 CREATE TABLE public.public_checkout_requests (
   request_key uuid PRIMARY KEY,
   payload_hash text NOT NULL,
-  challenge_hash text NOT NULL UNIQUE,
   order_id uuid NOT NULL UNIQUE REFERENCES public.orders(id),
   response jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
@@ -21,7 +20,7 @@ CREATE INDEX public_checkout_requests_created_at ON public.public_checkout_reque
 CREATE FUNCTION public.submit_public_checkout(
   p_request_key uuid, p_payload_hash text, p_customer jsonb DEFAULT NULL,
   p_items jsonb DEFAULT NULL, p_shipping jsonb DEFAULT NULL,
-  p_subtotal numeric DEFAULT NULL, p_challenge_hash text DEFAULT NULL
+  p_subtotal numeric DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = ''
 AS $$
@@ -47,8 +46,7 @@ BEGIN
   IF p_shipping IS NULL THEN
     RETURN NULL;
   END IF;
-  IF p_challenge_hash IS NULL OR p_challenge_hash !~ '^[0-9a-f]{64}$'
-     OR p_subtotal IS NULL OR p_items IS NULL OR p_customer->>'cpf' IS NULL
+  IF p_subtotal IS NULL OR p_items IS NULL OR p_customer->>'cpf' IS NULL
      OR COALESCE((SELECT sum((item->>'quantity')::integer)
                    FROM pg_catalog.jsonb_array_elements(p_items) item), 0)
          NOT BETWEEN 1 AND 5 THEN
@@ -57,9 +55,6 @@ BEGIN
 
   -- Serialize the admission checks across Edge Function instances.
   PERFORM pg_catalog.pg_advisory_xact_lock(83028, 1);
-  IF EXISTS (SELECT 1 FROM public.public_checkout_requests WHERE challenge_hash = p_challenge_hash) THEN
-    RETURN pg_catalog.jsonb_build_object('status', 'challenge_used');
-  END IF;
   SELECT count(*) INTO v_count FROM public.public_checkout_requests
     WHERE created_at > now() - interval '10 minutes';
   IF v_count >= 10 OR EXISTS (
@@ -105,14 +100,14 @@ BEGIN
   UPDATE public.orders SET payment_expires_at = v_expires WHERE id = v_order_id;
   v_order := (v_order - 'order_id') ||
     pg_catalog.jsonb_build_object('payment_expires_at', v_expires);
-  INSERT INTO public.public_checkout_requests (request_key, payload_hash, challenge_hash, order_id, response)
-  VALUES (p_request_key, p_payload_hash, p_challenge_hash, v_order_id, v_order);
+  INSERT INTO public.public_checkout_requests (request_key, payload_hash, order_id, response)
+  VALUES (p_request_key, p_payload_hash, v_order_id, v_order);
   RETURN v_order;
 END;
 $$;
-REVOKE ALL ON FUNCTION public.submit_public_checkout(uuid,text,jsonb,jsonb,jsonb,numeric,text)
+REVOKE ALL ON FUNCTION public.submit_public_checkout(uuid,text,jsonb,jsonb,jsonb,numeric)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submit_public_checkout(uuid,text,jsonb,jsonb,jsonb,numeric,text)
+GRANT EXECUTE ON FUNCTION public.submit_public_checkout(uuid,text,jsonb,jsonb,jsonb,numeric)
   TO service_role;
 
 -- Exclude linked orders before LIMIT so they cannot starve the expiration batch.
