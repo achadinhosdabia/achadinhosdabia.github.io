@@ -37,7 +37,7 @@ assert.equal(await one('select submit_public_checkout($1,$2)',[key(1),hash(1)]),
 const order = await submit(1);
 assert.equal(order.total,12.5);
 assert.equal(order.order_id,undefined);
-assert.ok(Math.abs(Date.parse(order.payment_expires_at)-Date.now()-1800000)<10000);
+assert.ok(Math.abs(Date.parse(order.payment_expires_at)-Date.now()-10800000)<10000);
 assert.deepEqual(await Promise.all([submit(1),submit(1)]),[order,order]);
 assert.deepEqual(await one('select submit_public_checkout($1,$2)',[key(1),hash(2)]),{status:'conflict'});
 assert.deepEqual(await submit(2),{status:'limited'});
