@@ -208,10 +208,8 @@
   testNote.style.display='block';
   testNote.style.marginBottom='12px';
   const submit=form.querySelector('button[type="submit"]');
-  const turnstileSiteKey=window.STORE_CONFIG?.publicCheckoutTurnstileSiteKey;
-  const publicCheckout=window.STORE_CONFIG?.publicCheckoutEnabled===true &&
-    Boolean(turnstileSiteKey);
-  let widgetId, challengeToken='', publicSubmitting=false, publicOrderLink=null;
+  const publicCheckout=window.STORE_CONFIG?.publicCheckoutEnabled===true;
+  let publicSubmitting=false, publicOrderLink=null;
   if(submit&&!publicCheckout){submit.before(testButton);testButton.before(testNote);}
   testButton.addEventListener('click',async()=>{
     if(!checkoutSnapshot){setMessage('Volte ao carrinho e selecione o frete.');return;}
@@ -285,7 +283,7 @@
   }
   function syncPublicSubmit(){
     if(!submit)return;
-    submit.disabled=!publicCheckout||!reviewedTotals||!challengeToken||publicSubmitting||Boolean(publicOrderLink);
+    submit.disabled=!publicCheckout||!reviewedTotals||publicSubmitting||Boolean(publicOrderLink);
     submit.setAttribute('aria-disabled',String(submit.disabled));
   }
   if(publicCheckout&&submit){
@@ -297,23 +295,6 @@
     form.querySelector('p > strong').parentElement.hidden=true;
     submit.textContent='Reservar pedido';
     createNote.textContent='A reserva e o total são confirmados pelo servidor.';
-    const challenge=document.createElement('div');
-    submit.before(challenge);
-    const script=document.createElement('script');
-    script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-    script.async=true;
-    script.addEventListener('load',()=>window.turnstile.ready(()=>{
-      widgetId=window.turnstile.render(challenge,{
-        sitekey:turnstileSiteKey, action:'public_checkout',
-        callback:token=>{challengeToken=token;syncPublicSubmit();},
-        'expired-callback':()=>{challengeToken='';syncPublicSubmit();},
-        'error-callback':()=>{challengeToken='';syncPublicSubmit();createNote.textContent='A verificação falhou. Atualize a página e tente novamente.';}
-      });
-    }));
-    script.addEventListener('error',()=>{
-      createNote.textContent='A verificação de segurança está indisponível.';
-    });
-    document.head.append(script);
   }
   dialog.addEventListener('cancel',event=>{if(publicSubmitting)event.preventDefault();});
   function buildOrderPayload(){
@@ -428,7 +409,7 @@
   }
   form.addEventListener('submit',async event=>{
     event.preventDefault();
-    if(!publicCheckout||!reviewedTotals||!challengeToken||publicSubmitting||publicOrderLink||!db)return;
+    if(!publicCheckout||!reviewedTotals||publicSubmitting||publicOrderLink||!db)return;
     const payload=buildOrderPayload();
     if(!payload||!form.reportValidity())return;
     const whatsappNumber=digits(window.STORE_CONFIG?.whatsapp);
@@ -446,7 +427,7 @@
     setMessage('Confirmando a reserva com a loja…');
     try{
       const {data,error}=await db.functions.invoke('checkout-create-order',{body:{
-        ...payload, ...reviewedTotals, mode:'public_order', challenge_token:challengeToken
+        ...payload, ...reviewedTotals, mode:'public_order'
       }});
       if(error){
         const detail=await error.context?.json?.().catch(()=>null);
@@ -473,9 +454,7 @@
     }finally{
       publicSubmitting=false;
       closeButton.disabled=false;
-      challengeToken='';
       syncPublicSubmit();
-      if(widgetId!==undefined)window.turnstile.reset(widgetId);
     }
   });
 })();
