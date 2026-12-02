@@ -15,12 +15,9 @@ Sorocaba/SP. O modo administrativo tem a própria chave de ativação.
    no projeto. Confira no banco que visitantes não leem pedidos, itens, reservas
    ou dados do checkout e não executam o RPC `submit_public_checkout`.
 2. Mantenha `PUBLIC_CHECKOUT_ENABLED=false` nos segredos das Edge Functions.
-   Configure `CHECKOUT_INTERNAL_SECRET` com pelo menos 32 caracteres e cadastre
-   `PUBLIC_CHECKOUT_TURNSTILE_SECRET` no Supabase. Cadastre os hosts permitidos
-   no widget Turnstile. O teste local usa `http://localhost:8000`; ajuste a URL
-   e a chave publicável do Supabase no `config.js` da cópia de homologação.
-   A chave pública do widget fica em
-   `publicCheckoutTurnstileSiteKey` no `config.js`. Confira também o WhatsApp
+   Configure `CHECKOUT_INTERNAL_SECRET` com pelo menos 32 caracteres.
+   O teste local usa `http://localhost:8000`; ajuste a URL e a chave publicável
+   do Supabase no `config.js` da cópia de homologação. Confira também o WhatsApp
    comercial nas configurações da loja.
 3. Publique somente as funções alteradas no projeto de homologação. As quatro
    aceitam chamada pública com a chave publicável e usam suas próprias verificações.
