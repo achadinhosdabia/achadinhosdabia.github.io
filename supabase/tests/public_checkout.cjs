@@ -31,8 +31,8 @@ const key = n => '00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const rows = async (sql, params) => (await db.query(sql,params)).rows;
 const one = async (sql, params) => Object.values((await rows(sql,params))[0])[0];
 const items = (product_id, quantity) => [{product_id,quantity}];
-const submit = (n,c=customer,i=items(first,1),sub=12.5,t=n) => one(
- 'select submit_public_checkout($1,$2,$3,$4,$5,$6,$7)',[key(n),hash(n),c,i,shipping,sub,hash(t)]);
+const submit = (n,c=customer,i=items(first,1),sub=12.5) => one(
+ 'select submit_public_checkout($1,$2,$3,$4,$5,$6)',[key(n),hash(n),c,i,shipping,sub]);
 assert.equal(await one('select submit_public_checkout($1,$2)',[key(1),hash(1)]),null);
 const order = await submit(1);
 assert.equal(order.total,12.5);
@@ -42,7 +42,6 @@ assert.deepEqual(await Promise.all([submit(1),submit(1)]),[order,order]);
 assert.deepEqual(await one('select submit_public_checkout($1,$2)',[key(1),hash(2)]),{status:'conflict'});
 assert.deepEqual(await submit(2),{status:'limited'});
 const different = {...customer,cpf:'12345678900'};
-assert.deepEqual(await submit(2,different,items(first,1),12.5,1),{status:'challenge_used'});
 await assert.rejects(submit(2,different,items(first,1),13),/Subtotal alterado/);
 assert.equal(await one('select stock from products where id=$1',[first]),3);
 assert.equal(await one('select count(*)::int from orders'),1);
@@ -65,5 +64,5 @@ for (const role of ['anon','authenticated']) {
  await assert.rejects(one('select count(*) from public_checkout_requests'),/permission denied/);
 }
 await db.close();
-console.log('OK: idempotência, conflito, limites, reutilização de desafio, rollback, saldo, expiração, conciliação e permissões');
+console.log('OK: idempotência, conflito, limites, rollback, saldo, expiração, conciliação e permissões');
 })().catch(error=>{ console.error(error); process.exitCode=1; });
