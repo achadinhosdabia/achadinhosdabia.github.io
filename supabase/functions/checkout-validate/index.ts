@@ -1,6 +1,7 @@
 // Achadinhos da BIA — validação final em modo de simulação.
 // NÃO cria pedidos, NÃO reserva estoque, NÃO inicia cobranças.
 // O servidor consulta novamente catálogo e frete; não confia em valores do browser.
+import { lookupCheckoutZip, normalizePlace, readCheckoutJson } from '../_shared/checkout-input.ts';
 const headers = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -26,8 +27,13 @@ const validCPF = (value: unknown) => {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers });
   if (req.method !== 'POST') return reply(405, { error: 'Método não permitido' });
+  let body;
   try {
-    const body = await req.json();
+    body = await readCheckoutJson(req);
+  } catch {
+    return reply(400, { error: 'Requisição de checkout inválida.' });
+  }
+  try {
     const items = body?.items;
     const customer = body?.customer;
     const address = body?.address;
@@ -62,6 +68,12 @@ Deno.serve(async (req) => {
       return reply(400, { error: 'Modalidade de entrega divergente.' });
     if (!['mercado_pago','pix_whatsapp'].includes(body.payment_method))
       return reply(400, { error: 'Forma de pagamento inválida.' });
+    if (mode === 'arrange') {
+      const place = await lookupCheckoutZip(digits(address.zip));
+      if (normalizePlace(place?.city) !== 'sorocaba' || place?.state !== 'SP' ||
+          normalizePlace(address.city) !== 'sorocaba' || address.state !== 'SP')
+        return reply(400, { error: 'Frete a combinar disponível somente para CEP de Sorocaba/SP.' });
+    }
 
     const url = Deno.env.get('SUPABASE_URL');
     const key = Deno.env.get('SUPABASE_ANON_KEY');
@@ -79,6 +91,7 @@ Deno.serve(async (req) => {
           ...(fn === 'quote-shipping' ? { 'x-checkout-internal-secret': internalSecret } : {}),
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
@@ -120,7 +133,7 @@ Deno.serve(async (req) => {
       total: Math.round((subtotal + price) * 100) / 100,
       message: 'Validação de teste concluída. Nenhum pedido foi criado.',
     });
-  } catch (err) {
-    return reply(503, { error: err instanceof Error ? err.message : 'Não foi possível validar o checkout.' });
+  } catch {
+    return reply(503, { error: 'Não foi possível validar o checkout.' });
   }
 });

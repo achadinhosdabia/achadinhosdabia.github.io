@@ -1,5 +1,5 @@
 // Webhook Mercado Pago Orders — somente ambiente de teste.
-// Verifica assinatura HMAC, Order e vínculo com pedido local. Não atualiza pedidos nem estoque.
+// Verifica assinatura HMAC, Order e vínculo local; a confirmação depende da flag de teste.
 const encoder = new TextEncoder();
 function json(status:number, body:unknown){return new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json","cache-control":"no-store"}});}
 function safeEqual(a:string,b:string){if(a.length!==b.length)return false;let mismatch=0;for(let i=0;i<a.length;i++)mismatch|=a.charCodeAt(i)^b.charCodeAt(i);return mismatch===0;}
@@ -12,7 +12,7 @@ Deno.serve(async(request:Request)=>{
  const signature=request.headers.get("x-signature")||"";
  const requestId=request.headers.get("x-request-id")||"";
  const ts=/\bts=([0-9]+)\b/.exec(signature)?.[1];
- const received=/\bv1=([a-f0-9]{64})\b/i.exec(signature)?.[1]?.toLowerCase();
+ const received=/\bv1=([a-f0-9]{64})\b/i.exec(signature)?.[1]?.toLowerCase() || "";
  if(!ts||!received||!requestId||requestId.length>256){console.warn("MP webhook rejected: missing or malformed signature headers",{hasTimestamp:!!ts,hasDigest:!!received,hasRequestId:!!requestId,requestIdTooLong:requestId.length>256});return json(401,{error:"Invalid signature"});}
  const timestamp=Number(ts);
  if(!Number.isSafeInteger(timestamp)||Math.abs(Date.now()-timestamp*1000)>10*60*1000){console.warn("MP webhook rejected: invalid or expired timestamp",{timestampIsInteger:Number.isSafeInteger(timestamp),ageSeconds:Number.isSafeInteger(timestamp)?Math.round((Date.now()-timestamp*1000)/1000):null});return json(401,{error:"Expired signature"});}

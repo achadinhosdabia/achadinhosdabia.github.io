@@ -3,6 +3,7 @@
 // NÃO reserva estoque e NÃO processa pagamento.
 // Deploy separado da loja GitHub Pages; não habilitar confirmação ainda.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { readCheckoutJson } from '../_shared/checkout-input.ts';
 
 const headers = {
   'Access-Control-Allow-Origin': '*',
@@ -18,7 +19,7 @@ Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers });
   if (request.method !== 'POST') return response(405, { error: 'Método não permitido' });
   try {
-    const body = await request.json();
+    const body = await readCheckoutJson(request);
     const items = body?.items;
     if (!Array.isArray(items) || items.length < 1 || items.length > 30)
       return response(400, { error: 'Informe de 1 a 30 itens.' });
@@ -28,9 +29,10 @@ Deno.serve(async (request) => {
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.product_id) ||
           !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 1000)
         return response(400, { error: 'Produto ou quantidade inválidos.' });
-      const qty = (quantities.get(item.product_id) || 0) + item.quantity;
+      const id = item.product_id.toLowerCase();
+      const qty = (quantities.get(id) || 0) + item.quantity;
       if (qty > 1000) return response(400, { error: 'Quantidade excedida.' });
-      quantities.set(item.product_id, qty);
+      quantities.set(id, qty);
     }
     const url = Deno.env.get('SUPABASE_URL');
     const anonKey = Deno.env.get('SUPABASE_ANON_KEY');

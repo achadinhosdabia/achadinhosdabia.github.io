@@ -1,5 +1,6 @@
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { readCheckoutJson } from '../_shared/checkout-input.ts';
 
 const allowedOrigins = new Set([
   'https://achadinhosdabia.github.io',
@@ -128,7 +129,7 @@ Deno.serve(async (req) => {
   }
 
   const requester =
-    req.headers.get('cf-connecting-ip') || 'unknown';
+    internal ? 'checkout-internal' : req.headers.get('cf-connecting-ip') || 'unknown';
 
   const now = Date.now();
   const visits = (recent.get(requester) || [])
@@ -150,7 +151,7 @@ Deno.serve(async (req) => {
   let input: any;
 
   try {
-    input = await req.json();
+    input = await readCheckoutJson(req);
   } catch {
     return json({ error: 'JSON inválido' }, 400, origin);
   }

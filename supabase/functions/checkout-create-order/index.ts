@@ -1,7 +1,6 @@
-// Achadinhos da BIA — criação de pedidos (desativada por padrão).
-// Ativar somente após testes controlados: CHECKOUT_ORDER_CREATION_ENABLED=true.
-// Não cria cobrança no Mercado Pago nem etiqueta no Melhor Envio.
+// Homologação administrativa e reserva pública usam flags independentes.
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { lookupCheckoutZip, normalizePlace, readCheckoutJson, sha256 } from '../_shared/checkout-input.ts';
 
 const allowedOrigins = new Set([
   'https://achadinhosdabia.github.io',
@@ -34,15 +33,25 @@ const cpfValid = (value: unknown) => {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: headersFor(req) });
   if (req.method !== 'POST') return respond(req, 405, { error: 'Método não permitido.' });
-  // Proteção contra ativação acidental, mesmo se a função for publicada.
-  if (Deno.env.get('CHECKOUT_ORDER_CREATION_ENABLED') !== 'true')
-    return respond(req, 503, { error: 'Criação de pedidos ainda desabilitada para testes.' });
   const origin = req.headers.get('origin');
-  if (origin !== 'https://achadinhosdabia.github.io' &&
-      origin !== 'http://localhost:8000' && origin !== 'http://127.0.0.1:8000')
+  if (!origin || !allowedOrigins.has(origin))
     return respond(req, 403, { error: 'Origem não autorizada.' });
+  const publicEnabled = Deno.env.get('PUBLIC_CHECKOUT_ENABLED') === 'true';
+  const adminEnabled = Deno.env.get('CHECKOUT_ORDER_CREATION_ENABLED') === 'true';
+  if (!publicEnabled && !adminEnabled)
+    return respond(req, 503, { error: 'Criação de pedidos indisponível.' });
+  let body;
   try {
-    const body = await req.json();
+    body = await readCheckoutJson(req);
+  } catch {
+    return respond(req, 400, { error: 'Requisição de checkout inválida.' });
+  }
+  const publicOrder = body?.mode === 'public_order';
+  if (publicOrder ? !publicEnabled : !adminEnabled)
+    return respond(req, 503, { error: 'Criação de pedidos indisponível.' });
+
+  let replay: (() => Promise<Response | null>) | undefined;
+  try {
     const requestKey = body?.request_key;
     if (typeof requestKey !== 'string' || !uuid.test(requestKey))
       return respond(req, 400, { error: 'Identificador único da compra obrigatório.' });
@@ -86,22 +95,7 @@ Deno.serve(async (req) => {
     if (manual && (shipping.company !== manualChoices[mode].company ||
                    shipping.service !== manualChoices[mode].service))
       return respond(req, 400, { error: 'Modalidade de entrega divergente.' });
-    if (mode === 'arrange') {
-      const city = normalize(String(address.city ?? '')).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      if (city !== 'sorocaba' || String(address.state ?? '').toUpperCase() !== 'SP')
-        return respond(req, 400, { error: 'Frete a combinar disponível somente para Sorocaba/SP.' });
-      // Não confiar somente na cidade digitada pelo cliente: validar o CEP no servidor.
-      const zipResponse = await fetch('https://viacep.com.br/ws/' + digits(address.zip) + '/json/', {
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!zipResponse.ok)
-        return respond(req, 503, { error: 'Não foi possível validar o CEP da entrega.' });
-      const zipData = await zipResponse.json();
-      const zipCity = normalize(zipData?.localidade).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      if (zipData?.erro || zipCity !== 'sorocaba' || String(zipData?.uf ?? '').toUpperCase() !== 'SP')
-        return respond(req, 400, { error: 'O CEP informado não pertence a Sorocaba/SP.' });
-    }
-    if (!['mercado_pago', 'pix_whatsapp'].includes(body.payment_method))
+    if (!(publicOrder ? ['pix_whatsapp'] : ['mercado_pago', 'pix_whatsapp']).includes(body.payment_method))
       return respond(req, 400, { error: 'Pagamento inválido.' });
 
     const url = Deno.env.get('SUPABASE_URL');
@@ -110,22 +104,101 @@ Deno.serve(async (req) => {
     const secret = Deno.env.get('CHECKOUT_INTERNAL_SECRET') || '';
     if (!url || !anon || !service || secret.length < 32)
       return respond(req, 503, { error: 'Checkout não configurado.' });
-    // TESTE RESTRITO: validar o JWT do operador e sua associação em admins.
-    // Não confiar no user_id enviado pelo navegador ou em checagem só no frontend.
-    const authorization = req.headers.get('authorization') || '';
-    const token = /^Bearer\s+(.+)$/i.exec(authorization)?.[1];
-    if (!token) return respond(req, 401, { error: 'Faça login como administrador para testar.' });
-    const userClient = createClient(url, anon, {
-      global: { headers: { Authorization: 'Bearer ' + token } },
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data: authData, error: authError } = await userClient.auth.getUser(token);
-    if (authError || !authData.user)
-      return respond(req, 401, { error: 'Sessão inválida ou expirada.' });
-    const { data: admin, error: adminError } = await userClient
-      .from('admins').select('user_id').eq('user_id', authData.user.id).maybeSingle();
-    if (adminError || !admin)
-      return respond(req, 403, { error: 'Somente administradores podem criar pedidos de teste.' });
+    const db = createClient(url, service, { auth: { persistSession: false } });
+    const normalizedItems = [...grouped].map(([product_id, quantity]) => ({ product_id, quantity }));
+    if (publicOrder) normalizedItems.sort((a, b) => a.product_id.localeCompare(b.product_id));
+    const customerData = {
+      name: customer.name.trim(), email: customer.email.trim().toLowerCase(),
+      phone: digits(customer.phone), cpf: digits(customer.cpf),
+    };
+    const addressData = {
+      zip: digits(address.zip), street: String(address.street).trim(),
+      number: String(address.number).trim(), complement: String(address.complement ?? '').trim(),
+      neighborhood: String(address.neighborhood).trim(),
+      city: String(address.city).trim(), state: String(address.state).toUpperCase(),
+    };
+    const publicResponse = (data: { status?: string } | null, successStatus: number) => {
+      if (!data) return null;
+      if (data.status === 'conflict')
+        return respond(req, 409, { error: 'Esta tentativa já foi usada com outros dados.' });
+      if (data.status === 'limited')
+        return respond(req, 429, { error: 'Limite de reservas atingido. Tente mais tarde.' });
+      if (data.status === 'challenge_used')
+        return respond(req, 403, { error: 'Refaça a verificação de segurança.' });
+      return respond(req, successStatus, { mode: 'public_order', order: data });
+    };
+    let publicIdentity;
+    let challengeHash;
+    const expectedSubtotal = body.expected_subtotal;
+    const expectedShipping = body.expected_shipping;
+    if (publicOrder) {
+      if (normalizedItems.reduce((total, item) => total + item.quantity, 0) > 5)
+        return respond(req, 400, { error: 'O checkout aceita até 5 unidades por pedido.' });
+      const fieldLimits = {
+        name: 120, email: 254, phone: 13, street: 200, number: 30,
+        complement: 120, neighborhood: 120, city: 120,
+      };
+      const fields = { ...customerData, ...addressData };
+      if (Object.entries(fieldLimits).some(([key, max]) => fields[key as keyof typeof fields].length > max) ||
+          Object.keys(addressData).some((key) => key !== 'zip' &&
+            address[key] != null && typeof address[key] !== 'string') ||
+          ![expectedSubtotal, expectedShipping].every((value) =>
+            typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1000000))
+        return respond(req, 400, { error: 'Confira os dados e o total da compra.' });
+      publicIdentity = {
+        p_request_key: requestKey,
+        p_payload_hash: await sha256(JSON.stringify([customerData, normalizedItems, addressData,
+          mode, normalize(shipping.company), normalize(shipping.service), expectedSubtotal, expectedShipping])),
+      };
+      const identity = publicIdentity;
+      replay = async () => {
+        const { data, error } = await db.rpc('submit_public_checkout', identity);
+        if (error) throw new Error('Falha ao consultar a tentativa de compra.');
+        return publicResponse(data, 200);
+      };
+      const saved = await replay();
+      if (saved) return saved;
+
+      const turnstileSecret = Deno.env.get('PUBLIC_CHECKOUT_TURNSTILE_SECRET');
+      if (!turnstileSecret) return respond(req, 503, { error: 'Checkout não configurado.' });
+      const token = body.challenge_token;
+      if (typeof token !== 'string' || token.length < 1 || token.length > 2048)
+        return respond(req, 400, { error: 'Conclua a verificação de segurança.' });
+      const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: turnstileSecret, response: token }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!verification.ok) throw new Error('Verificação de segurança indisponível.');
+      const result = await verification.json();
+      if (result.success !== true || result.action !== 'public_checkout' ||
+          result.hostname !== new URL(origin).hostname)
+        return await replay() ?? respond(req, 403, { error: 'Refaça a verificação de segurança.' });
+      challengeHash = await sha256(token);
+    } else {
+      const token = /^Bearer\s+(.+)$/i.exec(req.headers.get('authorization') || '')?.[1];
+      if (!token) return respond(req, 401, { error: 'Faça login como administrador para testar.' });
+      const userClient = createClient(url, anon, {
+        global: { headers: { Authorization: 'Bearer ' + token } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: authData, error: authError } = await userClient.auth.getUser(token);
+      if (authError || !authData.user)
+        return respond(req, 401, { error: 'Sessão inválida ou expirada.' });
+      const { data: admin, error: adminError } = await userClient
+        .from('admins').select('user_id').eq('user_id', authData.user.id).maybeSingle();
+      if (adminError || !admin)
+        return respond(req, 403, { error: 'Somente administradores podem criar pedidos de teste.' });
+    }
+
+    if (mode === 'arrange' || publicOrder) {
+      const place = await lookupCheckoutZip(addressData.zip);
+      if (mode === 'arrange' && (normalizePlace(place?.city) !== 'sorocaba' || place?.state !== 'SP'))
+        return respond(req, 400, { error: 'Frete a combinar disponível somente para CEP de Sorocaba/SP.' });
+      if (!place || normalizePlace(place.city) !== normalizePlace(addressData.city) || place.state !== addressData.state)
+        return respond(req, 400, { error: 'A cidade e a UF devem corresponder ao CEP informado.' });
+    }
 
     const invoke = async (name: string, payload: unknown) => {
       const res = await fetch(url + '/functions/v1/' + name, {
@@ -139,11 +212,10 @@ Deno.serve(async (req) => {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(15000),
       });
+      if (publicOrder && res.status === 409) return null;
       if (!res.ok) throw new Error('Falha na validação interna: ' + name);
       return res.json();
     };
-    const db = createClient(url, service, { auth: { persistSession: false } });
-    const normalizedItems = [...grouped].map(([product_id, quantity]) => ({ product_id, quantity }));
     const [catalog, freight] = manual
       ? [await invoke('checkout-preview', { items: normalizedItems }), null]
       : await Promise.all([
@@ -152,7 +224,7 @@ Deno.serve(async (req) => {
         ]);
     if (catalog?.mode !== 'preview_only' || !Array.isArray(catalog.items) ||
         catalog.items.length !== normalizedItems.length || (!manual && !Array.isArray(freight?.quotes)))
-      return respond(req, 409, { error: 'Produtos ou frete indisponíveis.' });
+      return await replay?.() ?? respond(req, 409, { error: 'Produtos ou frete indisponíveis.' });
     const selected = manual
       ? manualChoices[mode]
       : freight.quotes.find((q: { company?: unknown; service?: unknown }) =>
@@ -160,26 +232,36 @@ Deno.serve(async (req) => {
           normalize(q.service) === normalize(shipping.service));
     const price = Number(selected?.price);
     if (!selected || !Number.isFinite(price) || price < 0)
-      return respond(req, 409, { error: 'Frete alterado ou indisponível. Refaça a cotação.' });
+      return await replay?.() ?? respond(req, 409, { error: 'Frete alterado ou indisponível. Refaça a cotação.' });
+
+    const verifiedShipping = {
+      ...addressData,
+      company: selected.company, service: selected.service,
+      validated_price: Math.round(price * 100) / 100,
+    };
+    if (publicIdentity) {
+      if (catalog.subtotal !== expectedSubtotal || verifiedShipping.validated_price !== expectedShipping)
+        return await replay?.() ?? respond(req, 409, { error: 'Os valores mudaram. Confira o carrinho e o frete novamente.' });
+      const { data, error } = await db.rpc('submit_public_checkout', {
+        ...publicIdentity, p_customer: customerData, p_items: normalizedItems,
+        p_shipping: verifiedShipping, p_subtotal: catalog.subtotal, p_challenge_hash: challengeHash,
+      });
+      if (error) {
+        console.error('Falha na reserva pública', { code: error.code });
+        return respond(req, error.code === 'P0001' ? 409 : 503, {
+          error: 'Não foi possível reservar o estoque. Confira o carrinho e tente novamente.',
+        });
+      }
+      return publicResponse(data, 201) ?? respond(req, 503, { error: 'Pedido não confirmado.' });
+    }
 
     // O RPC relê preços, trava produtos e reserva estoque atomicamente.
     // Não aceitar preços ou total fornecidos pelo navegador.
     const { data, error } = await db.rpc('create_store_order_idempotent', {
       p_request_key: requestKey,
-      p_customer: {
-        name: customer.name.trim(), email: customer.email.trim(),
-        phone: digits(customer.phone), cpf: digits(customer.cpf),
-      },
+      p_customer: { ...customerData, email: customer.email.trim() },
       p_items: normalizedItems,
-      p_shipping: {
-        zip: digits(address.zip), street: String(address.street).trim(),
-        number: String(address.number).trim(),
-        complement: String(address.complement ?? '').trim(),
-        neighborhood: String(address.neighborhood).trim(),
-        city: String(address.city).trim(), state: String(address.state).toUpperCase(),
-        company: selected.company, service: selected.service,
-        validated_price: Math.round(price * 100) / 100,
-      },
+      p_shipping: verifiedShipping,
       p_payment_method: body.payment_method,
     });
     if (error) {
@@ -198,6 +280,8 @@ Deno.serve(async (req) => {
     return respond(req, 201, { mode: 'sandbox_order', order: data,
       message: 'Pedido registrado sem iniciar cobrança ou compra de frete.' });
   } catch (err) {
+    const saved = await replay?.().catch(() => null);
+    if (saved) return saved;
     console.error('Falha de checkout', err instanceof Error ? err.message : 'erro desconhecido');
     return respond(req, 503, { error: 'Não foi possível finalizar o pedido neste momento.' });
   }

@@ -64,6 +64,13 @@
     renderCart();
     toast('Produto adicionado ao carrinho!');
   };
+  window.removePurchasedCartItems = items => {
+    const purchased = new Map(items.map(({id,qty}) => [id,qty]));
+    cart = cart.map(item => ({...item, qty:item.qty-(purchased.get(item.id)||0)}))
+      .filter(item => item.qty>0);
+    resetShipping();
+    renderCart();
+  };
   document.addEventListener('click', event => {
     const add = event.target.closest('[data-cart-add]');
     if (add) { window.addToCart(add.dataset.cartAdd); return; }

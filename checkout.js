@@ -1,4 +1,4 @@
-// Prévia do checkout: consulta CEP sem criar pedidos ou iniciar pagamentos.
+// Prévia e confirmação de reservas conforme a configuração da loja.
 (() => {
   const dialog=document.getElementById('checkout-dialog');
   const form=document.getElementById('checkout-form');
@@ -6,7 +6,7 @@
   const field=name=>form.elements.namedItem(name);
   const message=document.getElementById('checkout-message');
   const zip=field('shipping_zip');
-  let lastZip='',requestId=0,checkoutSnapshot=null,validationRequest=0;
+  let lastZip='',requestId=0,checkoutSnapshot=null,validationRequest=0,reviewedTotals=null;
   // Uma chave por tentativa lógica de compra; não muda em reenvios do mesmo checkout.
   let checkoutRequestKey=null;
   const setMessage=(text)=>{message.textContent=text;};
@@ -53,11 +53,16 @@
     if(clean.length===8)lookupZip();
   });
   zip.addEventListener('blur',lookupZip);
-  document.getElementById('checkout-close').addEventListener('click',()=>dialog.close());
+  const closeButton=document.getElementById('checkout-close');
+  closeButton.addEventListener('click',()=>dialog.close());
   window.openCheckoutPreview=({items,shipping,destinationZip})=>{
-    if(!items?.length||!shipping||!/^\d{8}$/.test(destinationZip))return;
+    if(publicSubmitting||!items?.length||!shipping||!/^\d{8}$/.test(destinationZip))return;
     checkoutSnapshot={items:items.map(item=>({...item})),shipping:{...shipping},destinationZip};
     checkoutRequestKey=crypto.randomUUID();
+    reviewedTotals=null;
+    publicOrderLink?.remove();
+    publicOrderLink=null;
+    syncPublicSubmit();
     zip.value=destinationZip.slice(0,5)+'-'+destinationZip.slice(5);
     lastZip='';
     clearAddress();
@@ -103,6 +108,8 @@
         if(shipping!==0)throw new Error('Valor de entrega a combinar inválido.');
         if(total)total.textContent='Subtotal conferido: '+money(data.subtotal)+' | '+deliveryText(checkoutSnapshot.shipping)+' | Total dos produtos: '+money(data.subtotal);
         if(note)note.textContent='Produtos conferidos no Supabase. Eventual taxa de entrega será combinada separadamente pelo WhatsApp; não está incluída neste pedido.';
+        reviewedTotals={expected_subtotal:Number(data.subtotal),expected_shipping:0};
+        syncPublicSubmit();
         box.dataset.validation='ok';
         setMessage('Produtos conferidos. '+deliveryText(checkoutSnapshot.shipping)+'. O pedido ainda será validado pelo servidor.');
         return;
@@ -132,7 +139,9 @@
         setMessage('O frete mudou de '+money(oldPrice)+' para '+money(newPrice)+'. Volte ao carrinho e selecione novamente o frete antes de continuar.');
         box.dataset.validation='shipping-changed';
       }else{
-        setMessage('Produtos, preços e frete conferidos! A finalização da compra ainda está em desenvolvimento.');
+        reviewedTotals={expected_subtotal:Number(data.subtotal),expected_shipping:newPrice};
+        syncPublicSubmit();
+        setMessage(publicCheckout?'Produtos, preços e frete conferidos.':'Produtos, preços e frete conferidos! A finalização da compra ainda está em desenvolvimento.');
       }
     }catch(error){
       if(current!==validationRequest)return;
@@ -188,8 +197,7 @@
     if(!cpf.validity.valid)cpf.reportValidity();
   });
   field('customer_cpf').addEventListener('input',()=>field('customer_cpf').setCustomValidity(''));
-  // A chave é preparada para o fluxo futuro, mas não é enviada à função de simulação.
-  // Teste explícito: valida no servidor, mas nunca cria pedido ou cobra.
+  // A simulação consulta catálogo e frete sem reservar estoque.
   const testButton=document.createElement('button');
   testButton.type='button';
   testButton.className='btn btn-ghost';
@@ -200,7 +208,11 @@
   testNote.style.display='block';
   testNote.style.marginBottom='12px';
   const submit=form.querySelector('button[type="submit"]');
-  if(submit){submit.before(testButton);testButton.before(testNote);}
+  const turnstileSiteKey=window.STORE_CONFIG?.publicCheckoutTurnstileSiteKey;
+  const publicCheckout=window.STORE_CONFIG?.publicCheckoutEnabled===true &&
+    Boolean(turnstileSiteKey);
+  let widgetId, challengeToken='', publicSubmitting=false, publicOrderLink=null;
+  if(submit&&!publicCheckout){submit.before(testButton);testButton.before(testNote);}
   testButton.addEventListener('click',async()=>{
     if(!checkoutSnapshot){setMessage('Volte ao carrinho e selecione o frete.');return;}
     if(!form.reportValidity())return;
@@ -263,17 +275,47 @@
       setMessage('Simulação não concluída: '+(err?.message||'verifique os dados e tente novamente.'));
     }finally{testButton.disabled=false;}
   });
-  // Pré-integração segura: prepara o pedido, mas não chama a função de criação.
-  // A ativação exige uma etapa posterior e autorização explícita.
   const createNote=document.createElement('small');
   createNote.style.display='block';
   createNote.style.marginTop='8px';
   createNote.textContent='Criação de pedidos ainda bloqueada. A simulação acima não altera o estoque.';
   if(submit){
-    submit.disabled=true;
-    submit.setAttribute('aria-disabled','true');
     submit.after(createNote);
+    syncPublicSubmit();
   }
+  function syncPublicSubmit(){
+    if(!submit)return;
+    submit.disabled=!publicCheckout||!reviewedTotals||!challengeToken||publicSubmitting||Boolean(publicOrderLink);
+    submit.setAttribute('aria-disabled',String(submit.disabled));
+  }
+  if(publicCheckout&&submit){
+    const automaticPayment=form.querySelector('[value="mercado_pago"]');
+    automaticPayment.disabled=true;
+    automaticPayment.closest('label').remove();
+    form.querySelector('[value="pix_whatsapp"]').checked=true;
+    dialog.querySelector('.checkout-notice').textContent='Ao confirmar, a loja reserva os itens por 30 minutos. Combine o pagamento com a loja pelo WhatsApp.';
+    form.querySelector('p > strong').parentElement.hidden=true;
+    submit.textContent='Reservar pedido';
+    createNote.textContent='A reserva e o total são confirmados pelo servidor.';
+    const challenge=document.createElement('div');
+    submit.before(challenge);
+    const script=document.createElement('script');
+    script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async=true;
+    script.addEventListener('load',()=>window.turnstile.ready(()=>{
+      widgetId=window.turnstile.render(challenge,{
+        sitekey:turnstileSiteKey, action:'public_checkout',
+        callback:token=>{challengeToken=token;syncPublicSubmit();},
+        'expired-callback':()=>{challengeToken='';syncPublicSubmit();},
+        'error-callback':()=>{challengeToken='';syncPublicSubmit();createNote.textContent='A verificação falhou. Atualize a página e tente novamente.';}
+      });
+    }));
+    script.addEventListener('error',()=>{
+      createNote.textContent='A verificação de segurança está indisponível.';
+    });
+    document.head.append(script);
+  }
+  dialog.addEventListener('cancel',event=>{if(publicSubmitting)event.preventDefault();});
   function buildOrderPayload(){
     if(!checkoutSnapshot||!checkoutRequestKey)return null;
     const payment=form.querySelector('input[name="payment_method"]:checked')?.value;
@@ -384,5 +426,56 @@
       }
     });
   }
-  form.addEventListener('submit',event=>event.preventDefault());
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(!publicCheckout||!reviewedTotals||!challengeToken||publicSubmitting||publicOrderLink||!db)return;
+    const payload=buildOrderPayload();
+    if(!payload||!form.reportValidity())return;
+    const whatsappNumber=digits(window.STORE_CONFIG?.whatsapp);
+    if(!/^\d{12,15}$/.test(whatsappNumber)){
+      setMessage('O atendimento pelo WhatsApp está indisponível.');
+      return;
+    }
+    if(payload.address.zip!==checkoutSnapshot.destinationZip){
+      setMessage('O CEP mudou. Volte ao carrinho e selecione o frete para o novo CEP.');
+      return;
+    }
+    publicSubmitting=true;
+    closeButton.disabled=true;
+    syncPublicSubmit();
+    setMessage('Confirmando a reserva com a loja…');
+    try{
+      const {data,error}=await db.functions.invoke('checkout-create-order',{body:{
+        ...payload, ...reviewedTotals, mode:'public_order', challenge_token:challengeToken
+      }});
+      if(error){
+        const detail=await error.context?.json?.().catch(()=>null);
+        throw new Error(detail?.error||'Não foi possível confirmar a reserva. Tente novamente neste checkout.');
+      }
+      const order=data?.mode==='public_order'?data.order:null;
+      if(!order?.order_number)throw new Error('Reserva sem confirmação. Tente novamente neste checkout.');
+      const expired=Date.parse(order.payment_expires_at)<=Date.now();
+      setMessage(expired?'O prazo da reserva nº '+order.order_number+' já terminou.'
+        :'Pedido nº '+order.order_number+' recebido. Total: '+money(order.total)+'. Combine o pagamento com a loja pelo WhatsApp.'+
+          (payload.shipping.mode==='arrange'?' A entrega será combinada separadamente.':''));
+      publicOrderLink=document.createElement('a');
+      publicOrderLink.className='btn btn-ghost';
+      publicOrderLink.textContent='Falar com a loja no WhatsApp';
+      publicOrderLink.target='_blank';
+      publicOrderLink.rel='noopener noreferrer';
+      publicOrderLink.href='https://wa.me/'+whatsappNumber+'?text='+
+        encodeURIComponent('Olá! Gostaria de falar sobre o pedido #'+order.order_number+' da Achadinhos da BIA.');
+      createNote.after(publicOrderLink);
+      window.removePurchasedCartItems?.(checkoutSnapshot.items);
+      if(typeof refresh==='function')void refresh();
+    }catch(error){
+      setMessage(error.message);
+    }finally{
+      publicSubmitting=false;
+      closeButton.disabled=false;
+      challengeToken='';
+      syncPublicSubmit();
+      if(widgetId!==undefined)window.turnstile.reset(widgetId);
+    }
+  });
 })();
