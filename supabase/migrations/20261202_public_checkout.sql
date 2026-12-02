@@ -90,13 +90,13 @@ BEGIN
     RETURN pg_catalog.jsonb_build_object('status', 'limited');
   END IF;
 
-  v_order := public.create_store_order(p_customer, p_items, p_shipping, 'pix_whatsapp');
+  v_order := public.create_store_order(p_customer, p_items, p_shipping, 'mercado_pago');
   IF (v_order->>'subtotal')::numeric IS DISTINCT FROM p_subtotal THEN
     -- Raising also rolls back the inventory reservation and order.
     RAISE EXCEPTION 'Subtotal alterado';
   END IF;
   v_order_id := (v_order->>'order_id')::uuid;
-  v_expires := now() + interval '30 minutes';
+  v_expires := now() + interval '3 hours';
   UPDATE public.orders SET payment_expires_at = v_expires WHERE id = v_order_id;
   v_order := (v_order - 'order_id') ||
     pg_catalog.jsonb_build_object('payment_expires_at', v_expires);
