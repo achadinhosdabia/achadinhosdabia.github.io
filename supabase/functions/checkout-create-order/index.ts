@@ -123,12 +123,9 @@ Deno.serve(async (req) => {
         return respond(req, 409, { error: 'Esta tentativa já foi usada com outros dados.' });
       if (data.status === 'limited')
         return respond(req, 429, { error: 'Limite de reservas atingido. Tente mais tarde.' });
-      if (data.status === 'challenge_used')
-        return respond(req, 403, { error: 'Refaça a verificação de segurança.' });
       return respond(req, successStatus, { mode: 'public_order', order: data });
     };
     let publicIdentity;
-    let challengeHash;
     const expectedSubtotal = body.expected_subtotal;
     const expectedShipping = body.expected_shipping;
     if (publicOrder) {
@@ -159,23 +156,6 @@ Deno.serve(async (req) => {
       const saved = await replay();
       if (saved) return saved;
 
-      const turnstileSecret = Deno.env.get('PUBLIC_CHECKOUT_TURNSTILE_SECRET');
-      if (!turnstileSecret) return respond(req, 503, { error: 'Checkout não configurado.' });
-      const token = body.challenge_token;
-      if (typeof token !== 'string' || token.length < 1 || token.length > 2048)
-        return respond(req, 400, { error: 'Conclua a verificação de segurança.' });
-      const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secret: turnstileSecret, response: token }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!verification.ok) throw new Error('Verificação de segurança indisponível.');
-      const result = await verification.json();
-      if (result.success !== true || result.action !== 'public_checkout' ||
-          result.hostname !== new URL(origin).hostname)
-        return await replay() ?? respond(req, 403, { error: 'Refaça a verificação de segurança.' });
-      challengeHash = await sha256(token);
     } else {
       const token = /^Bearer\s+(.+)$/i.exec(req.headers.get('authorization') || '')?.[1];
       if (!token) return respond(req, 401, { error: 'Faça login como administrador para testar.' });
@@ -244,7 +224,7 @@ Deno.serve(async (req) => {
         return await replay?.() ?? respond(req, 409, { error: 'Os valores mudaram. Confira o carrinho e o frete novamente.' });
       const { data, error } = await db.rpc('submit_public_checkout', {
         ...publicIdentity, p_customer: customerData, p_items: normalizedItems,
-        p_shipping: verifiedShipping, p_subtotal: catalog.subtotal, p_challenge_hash: challengeHash,
+        p_shipping: verifiedShipping, p_subtotal: catalog.subtotal,
       });
       if (error) {
         console.error('Falha na reserva pública', { code: error.code });
